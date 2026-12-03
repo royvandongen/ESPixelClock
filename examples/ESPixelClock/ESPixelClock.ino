@@ -43,6 +43,7 @@
 #include <ElegantOTA.h>
 
 #include <time.h>
+#include <esp_sntp.h>
 #include <DS3231M.h> //https://github.com/SV-Zanshin/DS3231M
 #include <SHT21.h> //https://github.com/markbeee/SHT21
 DS3231M_Class DS3231M;
@@ -126,6 +127,9 @@ CRGBArray<NUM_LEDS> leds;
 
 
 #include "wifiSetup.h"
+#include "version.h"
+time_t lastNtpSync = 0;  // UTC of the last reply since boot, 0 = none yet
+#include "safety.h"
 #include "web.h"
 
 // wifi ssid and password should be added to a file in the sketch named secrets.h
@@ -213,27 +217,45 @@ void printLocalTime()
   }
 }
 
-void getNTPTime(){
-  if ( WiFi.status() == WL_CONNECTED) {
-    Serial.println("Getting NTP Time...");
-    configTzTime(tzInfo.c_str(), ntpServer1.c_str(), ntpServer2.c_str()); //get fresh NTP time
-    struct tm timeinfo;
-    if(!getLocalTime(&timeinfo)){
-      Serial.println("Failed to obtain NTP time");
-      return;
-    }
-    Serial.println(&timeinfo, "NTP Time: %A, %B %d %Y %H:%M:%S");
-    DS3231M.adjust(DateTime((uint32_t)time(nullptr)));      // Store UTC in the RTC
-    Serial.print(F("RTC time/date has been set.\n"));
-    printLocalTime(); // refresh the display right away
-  
-  } else {
-    Serial.println("Can't get NTP time without WiFi...");
-  }
+// The RTC is written only when a real NTP reply arrives. SNTP polls on its own (every 3 h
+// in this core) and retries by itself after failures.
+volatile bool ntpReplyPending = false;
+bool ntpStarted = false;
+
+void onNtpReply(struct timeval *tv){ // runs in the network task: only flag it, loop() does the I2C
+  ntpReplyPending = true;
+}
+
+void startNTP(){ // (re)starts SNTP, which asks the server right away. Does not block.
+  if (WiFi.status() != WL_CONNECTED) return;
+  Serial.println("Starting NTP");
+  sntp_set_time_sync_notification_cb(onNtpReply);
+  configTzTime(tzInfo.c_str(), ntpServer1.c_str(), ntpServer2.c_str());
+  ntpStarted = true;
+}
+
+void applyNtpReply(){
+  if (!ntpReplyPending) return;
+  ntpReplyPending = false;
+  lastNtpSync = time(nullptr);
+  DS3231M.adjust(DateTime((uint32_t)lastNtpSync));      // Store UTC in the RTC
+  Serial.println(F("NTP reply: RTC set."));
+  printLocalTime(); // refresh the display right away
+}
+
+// Call from loop(): sync at once when Wi-Fi comes (back) up, rather than at the next poll.
+void ntpTick(){
+  static bool wasConnected = true; // setup() already started NTP if it was connected
+  bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected && (!wasConnected || !ntpStarted)) startNTP();
+  wasConnected = connected;
+  applyNtpReply();
 }
 
 
 void setup() {
+  bootGuardCheck(); //first, so a crash anywhere later is counted
+
   // Start the LEDs first and blank them: the data line floats during reset,
   // so the strip shows random noise until the first frame is sent.
   // Hold the line low first so the LEDs see a clean reset before the first frame.
@@ -252,6 +274,7 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
 
   Serial.begin(115200);
+  Serial.println("Firmware " FW_VERSION);
   Serial.println("Reading data from EEPROM...");
  
   preferences.begin("ESPixelClock", true);
@@ -289,13 +312,16 @@ void setup() {
   loadFieldsFromEEPROM(fields, fieldCount);
   setupWifi();
   setupWeb();
+  setupBackup(server);
   ElegantOTA.begin(&server);    // Start ElegantOTA
   // Blank the display during an update, so the restart that follows starts from black.
   ElegantOTA.onStart([]() { rebooting = true; });
   ElegantOTA.onEnd([](bool success) { if (!success) rebooting = false; });
   server.begin();
   Serial.println("HTTP server started on port 80");
-  getNTPTime(); //get initial time
+  startNTP();
+  for (uint32_t t = millis(); ntpStarted && !ntpReplyPending && millis() - t < 5000; ) delay(50);
+  applyNtpReply();
   printLocalTime(); //so the first frame shows the NTP-corrected time
   temp = SHT21.getTemperature()+temperatureOffset; //get inital temp reading
   rh = SHT21.getHumidity();
@@ -426,6 +452,8 @@ void loop()
 {
   //handleWeb();
   ElegantOTA.loop();
+  wifiTick();
+  bootGuardHealthy();
   if (button1.pressed) {
     Serial.printf("Button 1 has been pressed\n");
     button1.pressed = false;
@@ -534,11 +562,9 @@ void loop()
     }
   } 
   
-  EVERY_N_HOURS(12){ //get NTP time every 12 hours, clock relies on RTC with <5ppm drift to keep time between intervals (<15 sec/month at normal temperatures)
-      getNTPTime(); //get fresh NTP time
-  }
+  ntpTick();
   if (tzChanged){
-    getNTPTime();
+    startNTP();
     Serial.println("tz changed");
     tzChanged=false;
   }

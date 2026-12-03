@@ -127,6 +127,16 @@ public:
 void setupWeb() {
 //ASYNC
   server.addHandler(new CrossOriginBlocker()); //first, so it is checked before every other handler
+  server.on("/version", HTTP_GET, [](AsyncWebServerRequest *request){
+    request->send(200, "text/plain", FW_VERSION);
+  });
+
+  // "<UTC epoch of last NTP reply> <seconds ago>", or "never" if none since boot.
+  server.on("/ntp", HTTP_GET, [](AsyncWebServerRequest *request){
+    time_t last = lastNtpSync;
+    request->send(200, "text/plain", last ? String((uint32_t)last) + " " + String((uint32_t)(time(nullptr) - last)) : String("never"));
+  });
+
   server.on("/heap", HTTP_GET, [](AsyncWebServerRequest *request){
     request->send(200, "text/plain", String(ESP.getFreeHeap()));
   });
