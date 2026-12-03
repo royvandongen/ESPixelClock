@@ -29,56 +29,88 @@ const bool apMode = true;
 // AP mode password
 const char WiFiAPPSK[] = "espixelclock";
 
+#define WIFI_BOOT_WAIT_MS 8000UL   // block this long at boot so the first frame can use NTP
+#define WIFI_AP_AFTER_MS  60000UL  // offline this long at runtime: also raise the setup AP
+#define WIFI_RETRY_MS     30000UL  // how often to retry the configured network
+#define WIFI_AP_HOLD_MS   300000UL // retry at least this often even with a client on the setup AP
+
+static String apName;
+static bool apUp = false;
+
+bool wifiConfigured() { return ssid.length() > 0 && ssid != "none"; }
+
+void startSetupAP() {
+    IPAddress Ip(192, 168, 1, 1);
+    IPAddress NMask(255, 255, 255, 0);
+    WiFi.setAutoReconnect(false); // constant scanning makes the AP unusable; wifiTick() retries instead
+    WiFi.mode(WIFI_AP_STA);
+    bool ok = WiFi.softAP(apName.c_str(), WiFiAPPSK);
+    WiFi.softAPConfig(Ip, Ip, NMask);
+    apUp = ok;
+    Serial.printf("Setup AP %s: %s, http://%s/\n", apName.c_str(), ok ? "up" : "FAILED", WiFi.softAPIP().toString().c_str());
+}
+
+void stopSetupAP() {
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    apUp = false;
+    Serial.println("Setup AP down");
+}
+
 void setupWifi() {
     // Set Hostname.
     String hostname(HOSTNAME);
-  
     uint64_t chipid = ESP.getEfuseMac();
     uint8_t mac = (uint8_t)(chipid>>40);
-    String hex = String(mac, HEX); // six octets
-    hostname += hex;
-  
-    char hostnameChar[hostname.length() + 1];
-    memset(hostnameChar, 0, hostname.length() + 1);
-  
-    for (uint8_t i = 0; i < hostname.length(); i++)
-      hostnameChar[i] = hostname.charAt(i);
-  
-    WiFi.setHostname(hostnameChar); 
-    // Print hostname.
+    hostname += String(mac, HEX); // six octets
+    apName = hostname;
     Serial.println("Hostname: " + hostname);
-    IPAddress Ip(192, 168, 1, 1);
-    IPAddress NMask(255, 255, 255, 0);
-//    WiFi.softAPConfig(Ip, Ip, NMask);  
 
+    WiFi.persistent(false);
+    WiFi.setHostname(hostname.c_str()); // before mode(), so DHCP sees it
+    WiFi.mode(WIFI_STA);
 
-    Serial.println ("Trying SSID " + ssid + ": *******");// + password);
-    WiFi.mode(WIFI_AP_STA);
+    if (!wifiConfigured()) {
+        startSetupAP();
+        return;
+    }
+    WiFi.setAutoReconnect(true);
+    Serial.println("Trying SSID " + ssid);
     WiFi.begin(ssid.c_str(), password.c_str());
-    uint32_t timer=millis();
-    while (WiFi.status() != WL_CONNECTED) {
-      delay(1000);
-      Serial.println("Connecting to WiFi..");
-      if(millis()-timer>8000){
-        Serial.println("Giving up on " + String(ssid) + " after 8 seconds of trying.");
-        WiFi.mode(WIFI_OFF);
-        delay(100);
-        WiFi.mode(WIFI_AP);
-        int a=WiFi.softAP(hostnameChar, WiFiAPPSK);
-        WiFi.softAPConfig(Ip, Ip, NMask);  
-        Serial.print("softap returned: ");Serial.println(a);
-        Serial.printf("Connect to Wi-Fi access point: %s\n", hostnameChar);
-        Serial.print("and open http://");
-        Serial.print(WiFi.softAPIP());
-        Serial.println("/ in your browser");
-        break;
-      }
+    uint32_t timer = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - timer < WIFI_BOOT_WAIT_MS) {
+        delay(250);
     }
-    if (WiFi.status() == WL_CONNECTED){
-      Serial.print(" CONNECTED TO: " + String(ssid) + ", IP: ");
-      Serial.println(WiFi.localIP());
-      
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.print("CONNECTED TO: " + ssid + ", IP: ");
+        Serial.println(WiFi.localIP());
+    } else {
+        Serial.println("Not connected yet; raising setup AP and continuing to retry");
+        startSetupAP();
     }
-    
+}
 
+// Call from loop(). Never gives up on the configured network.
+void wifiTick() {
+    static uint32_t offlineSince = 0, lastTry = 0, lastCheck = 0;
+    uint32_t ms = millis();
+    if (ms - lastCheck < 1000) return;
+    lastCheck = ms;
+
+    if (WiFi.status() == WL_CONNECTED) {
+        offlineSince = 0;
+        if (apUp) stopSetupAP();
+        return;
+    }
+    if (!wifiConfigured()) return;
+    if (offlineSince == 0) { offlineSince = ms; lastTry = ms; }
+    if (!apUp && ms - offlineSince >= WIFI_AP_AFTER_MS) startSetupAP();
+    if (ms - lastTry < WIFI_RETRY_MS) return;
+    // someone is using the setup page: leave the radio alone for a while
+    if (apUp && WiFi.softAPgetStationNum() > 0 && ms - lastTry < WIFI_AP_HOLD_MS) return;
+    lastTry = ms;
+    Serial.println("Retrying SSID " + ssid);
+    WiFi.disconnect();
+    WiFi.begin(ssid.c_str(), password.c_str());
 }
